@@ -210,7 +210,7 @@ func (a *RedisAuthenticator) Login(username string, password string) (string, er
 	}
 	conn := a.Redis.Get()
 	defer conn.Close()
-	_, err = conn.Do("SET", "octyne-token:"+token, username)
+	_, err = conn.Do("SET", "octyne-token:"+token, username, "EX", 60*60*24*31*3)
 	if err != nil {
 		return "", err
 	}
