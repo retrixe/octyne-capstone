@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 
 	"github.com/tailscale/hujson"
@@ -26,6 +28,7 @@ var defaultConfig = Config{
 
 func ReadConfig() (Config, error) {
 	config := defaultConfig
+	config.Servers = make(map[string]ServerConfig)
 	contents, err := os.ReadFile(ConfigJsonPath)
 	if err != nil {
 		return config, err
@@ -38,7 +41,37 @@ func ReadConfig() (Config, error) {
 	if err != nil {
 		return config, err
 	}
+	if err := validateConfig(&config); err != nil {
+		return config, err
+	}
 	return config, nil
+}
+
+func validateConfig(config *Config) error {
+	for name, srv := range config.Servers {
+		if srv.Renderer != "" {
+			switch srv.Renderer {
+			case "integrated", "systemd", "docker":
+			default:
+				return fmt.Errorf("server %q: unknown renderer %q", name, srv.Renderer)
+			}
+		}
+		renderer := srv.EffectiveRenderer()
+		switch renderer {
+		case "integrated", "systemd", "docker":
+		default:
+			return fmt.Errorf("server %q: unknown renderer %q", name, srv.Renderer)
+		}
+		switch srv.RestartPolicy {
+		case "", "on-failure", "always", "no":
+		default:
+			return fmt.Errorf("server %q: unknown restartPolicy %q", name, srv.RestartPolicy)
+		}
+		if renderer == "docker" && srv.EffectiveImage() == "" {
+			return errors.New("server " + name + ": renderer \"docker\" requires an image")
+		}
+	}
+	return nil
 }
 
 // Config is the main config for Octyne.
@@ -81,24 +114,66 @@ type UnixSocketConfig struct {
 
 // ServerConfig is the config for individual servers.
 type ServerConfig struct {
-	Enabled   bool   `json:"enabled"`
-	Directory string `json:"directory"`
-	Command   string `json:"command"`
-	/* {
-	  "EXPERIMENTAL_docker": {
-	    "image": "openjdk:17",
-	    "expose": ["25565:25565"],
-	    "net": "host",
-	    "volume": ["/home/mc/minecraft/Hub/plugins:/home/mc/minecraft/Hub/plugins"]
-	  }
-	} */
-	Docker map[string]interface{} `json:"EXPERIMENTAL_docker"`
+	Enabled       bool   `json:"enabled"`
+	Directory     string `json:"directory"`
+	Command       string `json:"command"`
+	Renderer      string `json:"renderer"`
+	Image         string `json:"image"`
+	CPULimit      string `json:"cpuLimit"`
+	MemLimit      string `json:"memLimit"`
+	RestartPolicy string `json:"restartPolicy"`
+	MaxRestarts   int    `json:"maxRestarts"`
+	Docker        map[string]interface{} `json:"EXPERIMENTAL_docker"`
+}
+
+// EffectiveRenderer returns the configured renderer, including legacy docker config.
+func (c ServerConfig) EffectiveRenderer() string {
+	switch c.Renderer {
+	case "docker", "systemd", "integrated":
+		return c.Renderer
+	case "":
+		if c.EffectiveImage() != "" {
+			return "docker"
+		}
+		return "integrated"
+	default:
+		return c.Renderer
+	}
+}
+
+// EffectiveImage returns the container image for docker mode.
+func (c ServerConfig) EffectiveImage() string {
+	if c.Image != "" {
+		return c.Image
+	}
+	if c.Docker != nil {
+		if img, ok := c.Docker["image"].(string); ok {
+			return img
+		}
+	}
+	return ""
+}
+
+// EffectiveRestartPolicy returns the restart policy with defaults applied.
+func (c ServerConfig) EffectiveRestartPolicy() string {
+	if c.RestartPolicy == "" {
+		return "on-failure"
+	}
+	return c.RestartPolicy
+}
+
+// EffectiveMaxRestarts returns max restarts with defaults applied.
+func (c ServerConfig) EffectiveMaxRestarts() int {
+	if c.MaxRestarts == 0 {
+		return 3
+	}
+	return c.MaxRestarts
 }
 
 // UnmarshalJSON unmarshals ServerConfig and sets default values.
 func (c *ServerConfig) UnmarshalJSON(data []byte) error {
 	type alias ServerConfig // Prevent recursive calls to UnmarshalJSON.
-	conf := alias{Enabled: true}
+	conf := alias{Enabled: true, RestartPolicy: "on-failure", MaxRestarts: 3}
 	err := json.Unmarshal(data, &conf)
 	*c = ServerConfig(conf)
 	return err
