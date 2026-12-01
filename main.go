@@ -73,6 +73,7 @@ func main() {
 
 	// Setup daemon connector.
 	connector := InitializeConnector(&config)
+	listenConfigReload(connector)
 	exitCode := 1
 	defer (func() {
 		if err := connector.Authenticator.Close(); err != nil {
