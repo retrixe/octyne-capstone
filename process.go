@@ -1,52 +1,95 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"log"
-	"os"
-	"os/exec"
-	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
+
+	"github.com/retrixe/octyne/renderer"
 )
 
 // Process defines a process running in octyne.
 type Process struct {
 	ServerConfigMutex sync.RWMutex
 	ServerConfig
-	Name         string
-	CommandMutex sync.RWMutex
-	Command      *exec.Cmd
-	Online       atomic.Int32   // 0 for offline, 1 for online, 2 for failure
-	Output       *io.PipeReader // Never change, don't need synchronisation.
-	Input        *io.PipeWriter // Never change, don't need synchronisation.
-	Stdin        io.WriteCloser // Synchronised by CommandMutex.
-	Crashes      atomic.Int32
-	Uptime       atomic.Int64
-	ToDelete     atomic.Bool
+	Name           string
+	CommandMutex   sync.RWMutex
+	Renderer       renderer.ProcessRenderer
+	Handle         renderer.Handle
+	stopRequested  atomic.Bool
+	Online         atomic.Int32 // 0 for offline, 1 for online, 2 for failure
+	Output         *io.PipeReader
+	Input          *io.PipeWriter
+	Stdin          io.WriteCloser
+	Crashes        atomic.Int32
+	Uptime         atomic.Int64
+	ToDelete       atomic.Bool
+}
+
+func (process *Process) rendererSpec() renderer.Spec {
+	process.ServerConfigMutex.RLock()
+	defer process.ServerConfigMutex.RUnlock()
+	return renderer.Spec{
+		Name:          process.Name,
+		Directory:     process.Directory,
+		Command:       process.Command,
+		Image:         process.EffectiveImage(),
+		CPULimit:      process.CPULimit,
+		MemLimit:      process.MemLimit,
+		RestartPolicy: process.EffectiveRestartPolicy(),
+		MaxRestarts:   process.EffectiveMaxRestarts(),
+	}
+}
+
+func (process *Process) ensureRenderer() error {
+	if process.Renderer != nil {
+		return nil
+	}
+	r, err := renderer.For(process.EffectiveRenderer())
+	if err != nil {
+		return err
+	}
+	process.Renderer = r
+	return nil
 }
 
 // CreateProcess creates and runs a process.
 func CreateProcess(name string, config ServerConfig, connector *Connector) *Process {
-	// Create the process.
 	output, input := io.Pipe()
 	process := &Process{
-		Name: name,
-		//Online:       0,
+		Name:         name,
 		ServerConfig: config,
 		Output:       output,
 		Input:        input,
-		//Crashes:      0,
-		//Uptime:       0,
 	}
-	// Run the command.
-	if config.Enabled {
-		process.StartProcess(connector) // Error is handled by StartProcess: skipcq GSC-G104
+	if err := process.ensureRenderer(); err != nil {
+		log.Println("Failed to initialize renderer for server " + name + ": " + err.Error())
+		process.Online.Store(2)
+		connector.AddProcess(process)
+		return process
+	}
+	spec := process.rendererSpec()
+	if handle, ok := process.Renderer.Adopt(spec); ok {
+		stdin, err := process.Renderer.Attach(handle, process.Input)
+		process.CommandMutex.Lock()
+		process.Handle = handle
+		process.Stdin = stdin
+		process.CommandMutex.Unlock()
+		if err != nil {
+			log.Println("Failed to attach to adopted server " + name + ": " + err.Error())
+			process.Online.Store(2)
+		} else {
+			info.Println("Adopted server " + name)
+			process.SendConsoleOutput("[Octyne] Adopted server " + name)
+			process.Online.Store(1)
+			process.Uptime.Store(handle.StartedAt().UnixNano())
+			go process.MonitorProcess(connector)
+		}
+	} else if config.Enabled {
+		process.StartProcess(connector) // skipcq GSC-G104
 	}
 	connector.AddProcess(process)
 	return process
@@ -58,94 +101,57 @@ func (process *Process) StartProcess(connector *Connector) error {
 	info.Println("Starting process (" + name + ")")
 	process.ServerConfigMutex.RLock()
 	defer process.ServerConfigMutex.RUnlock()
-	// Determine the command which should be run by Go and change the working directory.
-	cmd := strings.Split(process.ServerConfig.Command, " ")
-	if image, ok := process.ServerConfig.Docker["image"].(string); ok && image != "" {
-		dockerPath, err := exec.LookPath("podman")
-		if err != nil {
-			dockerPath, err = exec.LookPath("docker")
-			if err != nil {
-				log.Println("Failed to start server " + name + "! The following error occured: " +
-					"neither podman nor docker were found in your PATH.")
-				return err
-			}
-		}
-		selinuxEnabled := exec.Command("selinuxenabled").Run() == nil
-		port := "42069" //FIXME
-		cmd = []string{dockerPath, "run", "--rm", "-it", "--name", "octyne_" + port + "_" + name}
-		for key, value := range process.ServerConfig.Docker {
-			if key == "image" {
-				continue
-			} else if value == nil || value == "" {
-				cmd = append(cmd, "--"+key)
-			} else if str, ok := value.(string); ok {
-				cmd = append(cmd, "--"+key, str)
-			} else if arr, ok := value.([]string); ok {
-				for _, item := range arr {
-					cmd = append(cmd, "--"+key, item)
-				}
-			}
-		}
-		mount := ".:/opt"
-		if selinuxEnabled {
-			mount = mount + ":Z"
-		}
-		cmd = append(cmd, []string{"--volume", mount, "--workdir", "/opt", image}...)
-		cmd = append(cmd, strings.Split(process.ServerConfig.Command, " ")...)
+	if err := process.ensureRenderer(); err != nil {
+		log.Println("Failed to start server " + name + ": " + err.Error())
+		process.Online.Store(2)
+		return err
 	}
-	command := exec.Command(cmd[0], cmd[1:]...)
-	command.Dir = process.Directory
-	// Run the command after retrieving the standard out, standard in and standard err.
-	process.CommandMutex.Lock()
-	defer process.CommandMutex.Unlock()
-	process.Stdin, _ = command.StdinPipe()
-	command.Stdout = process.Input
-	command.Stderr = command.Stdout // We want the stderr and stdout to go to the same pipe.
-	err := command.Start()
-	// Check for errors.
+	spec := process.rendererSpec()
+	handle, err := process.Renderer.Start(spec)
 	process.Online.Store(2)
 	if err != nil {
 		log.Println("Failed to start server " + name + "! The following error occured: " + err.Error())
-	} else if _, err := os.FindProcess(command.Process.Pid); err != nil /* Windows */ ||
-		// command.Process.Signal(syscall.Signal(0)) != nil /* Unix, disabled */ ||
-		command.ProcessState != nil /* Universal */ {
-		log.Println("Server " + name + " is not online!")
-		// Get the stdout and stderr and log..
-		var stdout bytes.Buffer
-		stdout.ReadFrom(process.Output)
-		log.Println("Output:\n" + stdout.String())
-	} else {
-		info.Println("Started server " + name + " with PID " + strconv.Itoa(command.Process.Pid))
-		process.SendConsoleOutput("[Octyne] Started server " + name)
-		process.Online.Store(1)
-		process.Uptime.Store(time.Now().UnixNano())
+		return err
 	}
-	// Update and return.
-	process.Command = command
+	stdin, err := process.Renderer.Attach(handle, process.Input)
+	if err != nil {
+		log.Println("Failed to attach to server " + name + "! " + err.Error())
+		return err
+	}
+	process.CommandMutex.Lock()
+	process.Handle = handle
+	process.Stdin = stdin
+	process.CommandMutex.Unlock()
+	info.Println("Started server " + name)
+	process.SendConsoleOutput("[Octyne] Started server " + name)
+	process.Online.Store(1)
+	process.Uptime.Store(handle.StartedAt().UnixNano())
 	go process.MonitorProcess(connector)
-	return err
+	return nil
 }
 
 // StopProcess stops the process with SIGTERM.
 func (process *Process) StopProcess() {
 	info.Println("Stopping server " + process.Name)
 	process.SendConsoleOutput("[Octyne] Stopping server " + process.Name)
+	process.stopRequested.Store(true)
 	process.CommandMutex.RLock()
 	defer process.CommandMutex.RUnlock()
-	command := process.Command
-	// SIGTERM works with: Java, Node, npm, yarn v1, yarn v2, PaperMC, Velocity, BungeeCord, Waterfall
-	// SIGINT fails with yarn v1 and v2, hence is not used.
-	command.Process.Signal(syscall.SIGTERM)
+	if process.Renderer != nil && process.Handle != nil {
+		process.Renderer.Stop(process.Handle) // skipcq: GSC-G104
+	}
 }
 
 // KillProcess stops the process.
 func (process *Process) KillProcess() {
 	info.Println("Killing server " + process.Name)
 	process.SendConsoleOutput("[Octyne] Killing server " + process.Name)
+	process.stopRequested.Store(true)
 	process.CommandMutex.RLock()
 	defer process.CommandMutex.RUnlock()
-	command := process.Command
-	command.Process.Kill()
+	if process.Renderer != nil && process.Handle != nil {
+		process.Renderer.Kill(process.Handle) // skipcq: GSC-G104
+	}
 	process.Online.Store(0)
 }
 
@@ -153,7 +159,9 @@ func (process *Process) KillProcess() {
 func (process *Process) SendCommand(command string) {
 	process.CommandMutex.RLock()
 	defer process.CommandMutex.RUnlock()
-	fmt.Fprintln(process.Stdin, command)
+	if process.Stdin != nil {
+		fmt.Fprintln(process.Stdin, command)
+	}
 }
 
 // SendConsoleOutput sends console output to the stdout of the process.
@@ -165,48 +173,63 @@ func (process *Process) SendConsoleOutput(command string) {
 func (process *Process) MonitorProcess(connector *Connector) error {
 	defer (func() {
 		if e := recover(); e != nil {
-			log.Println(e) // In case of nil pointer exception. skipcq GO-S0904
+			log.Println(e) // skipcq GO-S0904
 		}
 	})()
-	// Exit immediately if there is no process.
 	process.CommandMutex.RLock()
-	defer process.CommandMutex.RUnlock()
-	if process.Command.Process == nil {
+	handle := process.Handle
+	process.CommandMutex.RUnlock()
+	if handle == nil {
 		return nil
 	}
-	// Wait for the command to finish execution.
-	err := process.Command.Wait()
-	// Mark as offline appropriately.
+	exitCode, err := handle.Wait()
+	rendererName := process.EffectiveRenderer()
+	policy := process.EffectiveRestartPolicy()
+	maxRestarts := process.EffectiveMaxRestarts()
+	stopRequested := process.stopRequested.Swap(false)
+
 	if process.ToDelete.Load() {
 		process.SendConsoleOutput("[Octyne] Server " + process.Name + " was marked for deletion, " +
 			"stopped/crashed, and has now been removed.")
-		if process, loaded := connector.Processes.LoadAndDelete(process.Name); loaded {
+		if proc, loaded := connector.Processes.LoadAndDelete(process.Name); loaded {
 			<-time.After(5 * time.Second)
-			process.Clients.Range(func(connection chan interface{}, _ string) bool {
+			proc.Clients.Range(func(connection chan interface{}, _ string) bool {
 				connection <- nil
 				return true
 			})
-			process.Clients.Clear()
+			proc.Clients.Clear()
 		}
-	} else if process.Command.ProcessState.Success() ||
-		process.Online.Load() == 0 /* SIGKILL (if done by Octyne) */ ||
-		process.Command.ProcessState.ExitCode() == 130 /* SIGINT */ ||
-		process.Command.ProcessState.ExitCode() == 143 /* SIGTERM */ {
+		return err
+	}
+
+	cleanStop := stopRequested || exitCode == 0 || exitCode == 130 || exitCode == 143
+	if cleanStop {
 		process.Online.Store(0)
 		process.Uptime.Store(0)
 		process.Crashes.Store(0)
 		info.Println("Server " + process.Name + " has stopped.")
 		process.SendConsoleOutput("[Octyne] Server " + process.Name + " has stopped.")
-	} else {
-		process.Online.Store(2)
-		process.Uptime.Store(0)
-		crashes := process.Crashes.Add(1)
-		process.SendConsoleOutput("[Octyne] Server " + process.Name + " has crashed!")
-		info.Println("Server " + process.Name + " has crashed!")
-		if crashes <= 3 {
-			process.SendConsoleOutput("[Octyne] Restarting server " + process.Name + " due to default behaviour.")
-			go process.StartProcess(connector) // go'ing here is more convenient than CommandMutex.RUnlock
+		if !stopRequested && rendererName == "integrated" && policy == "always" {
+			process.SendConsoleOutput("[Octyne] Restarting server " + process.Name + " due to restart policy.")
+			go process.StartProcess(connector)
 		}
+		return err
+	}
+
+	process.Online.Store(2)
+	process.Uptime.Store(0)
+	crashes := process.Crashes.Add(1)
+	process.SendConsoleOutput("[Octyne] Server " + process.Name + " has crashed!")
+	info.Println("Server " + process.Name + " has crashed!")
+	if rendererName == "docker" || rendererName == "systemd" {
+		return err
+	}
+	if policy == "no" {
+		return err
+	}
+	if policy == "always" || (policy == "on-failure" && crashes <= int32(maxRestarts)) {
+		process.SendConsoleOutput("[Octyne] Restarting server " + process.Name + " due to restart policy.")
+		go process.StartProcess(connector)
 	}
 	return err
 }
