@@ -31,7 +31,7 @@ func DockerRunArgs(spec Spec, selinuxZ bool) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	mount := dir + ":/opt"
+	mount := dir + ":/data"
 	if selinuxZ {
 		mount += ":Z"
 	}
@@ -41,7 +41,7 @@ func DockerRunArgs(spec Spec, selinuxZ bool) ([]string, error) {
 		"--name", name,
 		"--network", "host",
 		"--volume", mount,
-		"--workdir", "/opt",
+		"--workdir", "/data",
 	}
 	if spec.CPULimit != "" {
 		args = append(args, "--cpus", spec.CPULimit)

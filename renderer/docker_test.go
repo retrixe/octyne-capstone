@@ -18,7 +18,7 @@ func TestDockerRunArgs(t *testing.T) {
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
 		"--detach", "--replace", "octyne-paper", "--network", "host",
-		"/srv/mc:/opt:Z", "--cpus", "1.5", "--memory", "512M",
+		"/srv/mc:/data:Z", "--cpus", "1.5", "--memory", "512M",
 		"--restart", "on-failure:3", "openjdk:17", "java",
 	} {
 		if !strings.Contains(joined, want) {
