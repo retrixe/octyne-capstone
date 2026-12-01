@@ -109,6 +109,13 @@ func configReloadEndpoint(connector *Connector, w http.ResponseWriter, r *http.R
 // GET /servers
 type serversResponse struct {
 	Servers map[string]interface{} `json:"servers"`
+	Node    *nodeStatsResponse     `json:"node,omitempty"`
+}
+
+type nodeStatsResponse struct {
+	CPUUsage    float64 `json:"cpuUsage"`
+	MemoryUsage uint64  `json:"memoryUsage"`
+	TotalMemory uint64  `json:"totalMemory"`
 }
 
 func serversEndpoint(connector *Connector, w http.ResponseWriter, r *http.Request) {
@@ -143,7 +150,17 @@ func serversEndpoint(connector *Connector, w http.ResponseWriter, r *http.Reques
 	if errored {
 		return
 	}
-	writeJsonStructRes(w, serversResponse{Servers: processes}) // skipcq GSC-G104
+	res := serversResponse{Servers: processes}
+	if r.URL.Query().Get("extrainfo") == "true" {
+		if node, err := system.GetNodeStats(); err == nil {
+			res.Node = &nodeStatsResponse{
+				CPUUsage:    node.CPUUsage,
+				MemoryUsage: node.MemoryUsage,
+				TotalMemory: node.TotalMemory,
+			}
+		}
+	}
+	writeJsonStructRes(w, res) // skipcq GSC-G104
 }
 
 // GET /server/{id}
@@ -192,22 +209,17 @@ func serverEndpoint(connector *Connector, w http.ResponseWriter, r *http.Request
 }
 
 func serverEndpointGet(w http.ResponseWriter, process *ExposedProcess) {
-	// Get the PID of the process.
 	var stat system.ProcessStats
 	process.CommandMutex.RLock()
 	defer process.CommandMutex.RUnlock()
-	if process.Command != nil &&
-		process.Command.Process != nil &&
-		// Command.ProcessState == nil && // ProcessState isn't mutexed, the next if should suffice
-		process.Online.Load() == 1 {
-		// Get CPU usage and memory usage of the process.
-		var err error
-		stat, err = system.GetProcessStats(process.Command.Process.Pid)
+	if process.Handle != nil && process.Renderer != nil && process.Online.Load() == 1 {
+		rs, err := process.Renderer.Stats(process.Handle)
 		if err != nil {
-			log.Println("Failed to get server statistics for "+process.Name+"! Is ps available?", err)
+			log.Println("Failed to get server statistics for "+process.Name+"!", err)
 			httpError(w, "Internal Server Error!", http.StatusInternalServerError)
 			return
 		}
+		stat = system.ProcessStats{CPUUsage: rs.CPUUsage, RSSMemory: rs.RSSMemory}
 	}
 
 	// Send a response.
