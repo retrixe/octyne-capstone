@@ -99,13 +99,13 @@ func CreateProcess(name string, config ServerConfig, connector *Connector) *Proc
 func (process *Process) StartProcess(connector *Connector) error {
 	name := process.Name
 	info.Println("Starting process (" + name + ")")
-	process.ServerConfigMutex.RLock()
-	defer process.ServerConfigMutex.RUnlock()
 	if err := process.ensureRenderer(); err != nil {
 		log.Println("Failed to start server " + name + ": " + err.Error())
 		process.Online.Store(2)
 		return err
 	}
+	// rendererSpec takes the config lock itself. Do not hold it across Start/Attach:
+	// RWMutex is not reentrant, and those calls can block for seconds.
 	spec := process.rendererSpec()
 	handle, err := process.Renderer.Start(spec)
 	process.Online.Store(2)

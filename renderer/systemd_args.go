@@ -33,7 +33,9 @@ func systemdRestartValue(policy string) string {
 
 // SystemdRunArgs builds arguments for `systemd-run --user` (excluding the binary).
 func SystemdRunArgs(spec Spec, fifo string) ([]string, error) {
-	unit := SystemdUnitName(spec.Name)
+	// systemd-run appends .service when the suffix is omitted. Pass the stem so the
+	// unit is octyne-<name>.service, matching systemctl and journalctl.
+	unit := strings.TrimSuffix(SystemdUnitName(spec.Name), ".service")
 	args := []string{
 		"--user", "--unit", unit, "--quiet", "--collect",
 		"-p", "WorkingDirectory=" + spec.Directory,

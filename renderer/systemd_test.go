@@ -43,7 +43,7 @@ func TestSystemdRunArgs(t *testing.T) {
 	}
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
-		"--unit", "octyne-paper.service",
+		"--unit", "octyne-paper",
 		"WorkingDirectory=/srv/mc",
 		"Restart=on-failure",
 		"StartLimitBurst=4",

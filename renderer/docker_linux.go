@@ -27,12 +27,13 @@ func newDockerRenderer() (ProcessRenderer, error) {
 }
 
 type dockerHandle struct {
-	spec      Spec
-	startedAt time.Time
-	output    io.Writer
-	mu        sync.Mutex
-	attach    *exec.Cmd
-	attachIn  io.WriteCloser
+	spec       Spec
+	startedAt  time.Time
+	output     io.Writer
+	replayLogs bool
+	mu         sync.Mutex
+	attach     *exec.Cmd
+	attachIn   io.WriteCloser
 }
 
 func (h *dockerHandle) Wait() (int, error) {
@@ -144,7 +145,7 @@ func (r *dockerRenderer) Adopt(spec Spec) (Handle, bool) {
 	if err != nil {
 		startedAt = time.Now()
 	}
-	return &dockerHandle{spec: spec, startedAt: startedAt}, true
+	return &dockerHandle{spec: spec, startedAt: startedAt, replayLogs: true}, true
 }
 
 func (h *dockerHandle) startAttach(podman string, output io.Writer) error {
@@ -172,7 +173,13 @@ func (h *dockerHandle) startAttach(podman string, output io.Writer) error {
 
 func (r *dockerRenderer) Attach(h Handle, output io.Writer) (io.WriteCloser, error) {
 	dh := h.(*dockerHandle)
-	_, _ = r.runPodman("logs", "--tail", "200", ContainerName(dh.spec.Name))
+	dh.mu.Lock()
+	replay := dh.replayLogs
+	dh.replayLogs = false
+	dh.mu.Unlock()
+	if replay {
+		_, _ = r.runPodman("logs", "--tail", "200", ContainerName(dh.spec.Name))
+	}
 	if err := dh.startAttach(r.podman, output); err != nil {
 		return nil, err
 	}
